@@ -27,8 +27,11 @@ Everything was tested in Flycast, never on a Dreamcast. Nobody has yet seen ther
 - **Music** is a recording of the original note data, streamed from the disc, instead of being played live. It
   is cleaner than on the DS. Details: `MUSIC.md`.
 - **The movie** was converted from the original's picture and sound; its size and rate are the same.
-- **Saves** go to a VMU by themselves: 17 blocks, more with ghosts. Without a VMU nothing is kept, and
-  the game says so. The number of saved ghosts depends on the free blocks.
+- **Saves** go to a VMU by themselves and take at most 29 blocks. Without a VMU nothing is kept, and
+  the game says so. All 24 ghosts fit; if they are unusually long together, their paths are rounded a little.
+  While a new copy is written the old one stays, if the card has room for both. Saves of disc v4 and
+  older are read and written again in the small format; older discs cannot read the new ones.
+- **Sizes** of characters and enemies differ from the original on purpose (`proportions.c`).
 - **Languages:** English, French, German, Italian and Spanish, chosen by the setting of the console. Japanese
   consoles get English.
 - PAL consoles get 60 Hz only.

@@ -19,7 +19,7 @@
 #define IMAGE_SIZE 0x10000
 #define SETTLE_MS 1000                          /* wait for more changes before writing */
 #define SETTLE_MAX_MS 5000
-#define START_BLOCKS 17                         /* free blocks that a new save needs */
+#define START_BLOCKS SAVE_MAX_BLOCKS            /* free blocks to ask for, so that the save can never outgrow the card */
 #define RETRY_MS 2000                           /* after a failed write to a card that is still there */
 
 /* KallistiOS changes threads only every 10 ms, so the save thread computes in short pieces and the
@@ -32,74 +32,13 @@ static void breathe(void)
     if (sBackground) thd_sleep(1);
 }
 
-/* --- compression (no KOS calls in this part) --------------------------------------------------------
+#include "save_pack.h"
+
+/* --- the first format, up to disc v4: only read ------------------------------------------------------
  * A flag byte for every 8 items, lowest bit first: 0 = one byte as it is, 1 = two bytes for a copy of
  * 3 to 18 bytes from 1 to 4096 bytes back: low 8 bits of (distance - 1), then its high 4 bits and
  * (length - 3) << 4. */
 #define MIN_COPY 3
-#define MAX_COPY 18
-#define MAX_DISTANCE 4096
-#define PACKED_MAX(n) ((n) + (n) / 8 + 16)
-#define HASH_SIZE 4096
-#define MAX_TRIES 24
-
-static u32 hash3(const u8 *p) { return ((p[0] | p[1] << 8 | p[2] << 16) * 2654435761u) >> 20; }
-
-/* work: HASH_SIZE + MAX_DISTANCE entries. n is at most 0x10000. Returns the packed size. */
-static u32 pack(const u8 *src, u32 n, u8 *dst, u16 *work)
-{
-    u16 *head = work, *prev = work + HASH_SIZE; /* positions + 1, 0 = none; prev is a ring */
-    u32 pos = 0, out = 0, flags = 0, bit = 8;
-    memset(head, 0, HASH_SIZE * sizeof *head);
-    u32 pause = PIECE;
-    while (pos < n) {
-        u32 best = 0, from = 0;
-        if (pos >= pause) {
-            pause = pos + PIECE;
-            breathe();
-        }
-        if (bit == 8) {
-            bit = 0;
-            flags = out++;
-            dst[flags] = 0;
-        }
-        if (pos + MIN_COPY <= n) {
-            u32 limit = n - pos < MAX_COPY ? n - pos : MAX_COPY;
-            u32 c = head[hash3(src + pos)];
-            for (int tries = MAX_TRIES; c != 0 && pos - (c - 1) <= MAX_DISTANCE && tries != 0; tries--) {
-                const u8 *a = src + c - 1, *b = src + pos;
-                u32 len = 0;
-                while (len < limit && a[len] == b[len]) len++;
-                if (len > best) {
-                    best = len;
-                    from = c - 1;
-                    if (len == limit) break;
-                }
-                u32 older = prev[(c - 1) % MAX_DISTANCE];
-                if (older >= c) break;          /* its place in the ring has been used again */
-                c = older;
-            }
-        }
-        if (best >= MIN_COPY) {
-            u32 d = pos - from - 1;
-            dst[flags] |= 1 << bit;
-            dst[out++] = (u8)d;
-            dst[out++] = (u8)(d >> 8 | (best - MIN_COPY) << 4);
-        } else {
-            best = 1;
-            dst[out++] = src[pos];
-        }
-        for (; best != 0; best--, pos++) {
-            if (pos + MIN_COPY <= n) {
-                u32 h = hash3(src + pos);
-                prev[pos % MAX_DISTANCE] = head[h];
-                head[h] = (u16)(pos + 1);
-            }
-        }
-        bit++;
-    }
-    return out;
-}
 
 /* FALSE when the data does not decode to exactly n bytes. */
 static bool unpack(const u8 *src, u32 packed, u8 *dst, u32 n)
@@ -139,7 +78,7 @@ static u32 crc32(const u8 *p, u32 n)
     }
     return ~crc;
 }
-/* --- end of the compression ---------------------------------------------------------------------------- */
+/* --- end of the first format ---------------------------------------------------------------------------- */
 
 typedef struct {
     char magic[4];
@@ -149,7 +88,7 @@ typedef struct {
     u32 crc;                                    /* of the image */
 } SaveHeader;
 
-static const char kMagic[4] = { 'S', 'R', 'S', '1' };
+static const char kMagic[4] = { 'S', 'R', 'S', '2' }, kMagicOld[4] = { 'S', 'R', 'S', '1' };
 static const char *const kFile[2] = { "RACEDATA_01", "RACEDATA_02" };
 
 static u8 sImage[IMAGE_SIZE] __attribute__((aligned(4)));
@@ -206,12 +145,18 @@ static int read_file(maple_device_t *dev, const char *name, SaveHeader *h, u8 *i
     r = -1;
     if (vmu_pkg_parse(file, size, &pkg) == 0 && pkg.data_len >= (int)sizeof *h) {
         memcpy(h, pkg.data, sizeof *h);
-        if (memcmp(h->magic, kMagic, 4) == 0 && h->imageSize == IMAGE_SIZE &&
-            h->packedSize <= pkg.data_len - sizeof *h &&
-            unpack(pkg.data + sizeof *h, h->packedSize, image, IMAGE_SIZE) &&
-            crc32(image, IMAGE_SIZE) == h->crc) {
-            r = 1;
+        const u8 *packed = pkg.data + sizeof *h;
+        bool ok = false;
+        if (h->imageSize == IMAGE_SIZE && h->packedSize <= pkg.data_len - sizeof *h) {
+            if (memcmp(h->magic, kMagic, 4) == 0) {
+                Pack *work = malloc(sizeof *work);
+                if (work != NULL) ok = save_unpack(packed, h->packedSize, image, IMAGE_SIZE, work);
+                free(work);
+            } else if (memcmp(h->magic, kMagicOld, 4) == 0) {
+                ok = unpack(packed, h->packedSize, image, IMAGE_SIZE);
+            }
         }
+        if (ok && crc32(image, IMAGE_SIZE) == h->crc) r = 1;
     }
     free(file);
     return r;
@@ -264,13 +209,19 @@ static int write_card(maple_device_t *dev, const CardState *card)
     int status = SAVE_ERROR;
     u8 *file = NULL;
     int size = 0;
-    u8 *data = malloc(sizeof(SaveHeader) + PACKED_MAX(IMAGE_SIZE));
-    u16 *work = malloc((HASH_SIZE + MAX_DISTANCE) * sizeof *work);
-    if (data != NULL && work != NULL) {
+    u8 *data = malloc(sizeof(SaveHeader) + SAVE_MAX_PACKED), *copy = malloc(IMAGE_SIZE);
+    Pack *work = malloc(sizeof *work);
+    u32 packed = 0;
+    if (data != NULL && copy != NULL && work != NULL) {
+        packed = save_pack(sSnapshot, copy, IMAGE_SIZE, data + sizeof(SaveHeader), work);
+        /* what a later start will read, and a check of the packed data */
+        if (packed != 0 && !save_unpack(data + sizeof(SaveHeader), packed, copy, IMAGE_SIZE, work)) packed = 0;
+    }
+    if (packed != 0) {
         SaveHeader h = { .id = sSaveId, .sequence = sSequence + 1, .imageSize = IMAGE_SIZE };
         memcpy(h.magic, kMagic, 4);
-        h.crc = crc32(sSnapshot, IMAGE_SIZE);
-        h.packedSize = pack(sSnapshot, IMAGE_SIZE, data + sizeof h, work);
+        h.crc = crc32(copy, IMAGE_SIZE);
+        h.packedSize = packed;
         memcpy(data, &h, sizeof h);
         vmu_pkg_t pkg = {
             .desc_short = "SEGA ALL-STARS", .desc_long = "Sonic & SEGA All-Stars Racing",
@@ -282,6 +233,7 @@ static int write_card(maple_device_t *dev, const CardState *card)
         if (vmu_pkg_build(&pkg, &file, &size) < 0) file = NULL;
     }
     free(work);
+    free(copy);
     free(data);
     if (file == NULL) return SAVE_ERROR;
     int whole = (size + VMU_BLOCK_SIZE - 1) / VMU_BLOCK_SIZE * VMU_BLOCK_SIZE;
@@ -530,6 +482,11 @@ void save_load(void)
             loaded = true;
             sSaveId = card.header.id;
             sSequence = card.header.sequence;
+            if (memcmp(card.header.magic, kMagicOld, 4) == 0) {     /* write it again in the small format */
+                sDirty = true;
+                sChanges++;
+                sFirstChange = sLastChange = timer_ms_gettime64();
+            }
         } else if (card.unreadable) {
             unreadable = true;
         } else if (card.unformatted) {
